@@ -14,6 +14,9 @@ var gitlabGroupBulkCmd = &cobra.Command{
 	Short: "Align gitlab groups to the default settings",
 	Long: `Align gitlab groups to the default settings.
 
+Top-level groups also get the default labels, which their subgroups and
+projects inherit. Labels added by hand are left alone.
+
 The command always reports the groups that differ before touching anything,
 and asks for confirmation before applying.`,
 	Example: `
@@ -56,6 +59,14 @@ and asks for confirmation before applying.`,
 
 			for _, key := range keys {
 				ui.Item("%s: %v -> %v", key, drift.From[key], drift.Changes[key])
+			}
+
+			for _, label := range drift.Labels {
+				state := "outdated"
+				if label.ID == 0 {
+					state = "missing"
+				}
+				ui.Item("label %s: %s", label.Label.Name, state)
 			}
 		}
 
