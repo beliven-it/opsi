@@ -1,6 +1,7 @@
 package gitlab
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -236,5 +237,141 @@ func TestDeprovisioning(t *testing.T) {
 
 	if err := g.Deprovisioning("ghost", false); err == nil || !strings.Contains(err.Error(), "does not exist") {
 		t.Errorf("expected a does-not-exist error, got %v", err)
+	}
+}
+
+func TestIsTopLevelGroup(t *testing.T) {
+	if !isTopLevelGroup(map[string]any{"id": float64(1), "parent_id": nil}) {
+		t.Error("a group without parent should be top-level")
+	}
+
+	if isTopLevelGroup(map[string]any{"id": float64(2), "parent_id": float64(1)}) {
+		t.Error("a group with a parent should not be top-level")
+	}
+}
+
+func TestGroupLabelsDiff(t *testing.T) {
+	desired := []groupLabel{
+		{Name: "missing", Color: "#111111", Description: "missing label"},
+		{Name: "matching", Color: "#222222", Description: "matching label"},
+		{Name: "recolored", Color: "#333333", Description: "recolored label"},
+		{Name: "redescribed", Color: "#444444", Description: "new description"},
+	}
+
+	current := []gitlabLabelResponse{
+		{ID: 2, Name: "matching", Color: "#222222", Description: "matching label"},
+		{ID: 3, Name: "recolored", Color: "#999999", Description: "recolored label"},
+		{ID: 4, Name: "redescribed", Color: "#444444", Description: "old description"},
+		{ID: 5, Name: "custom", Color: "#555555", Description: "added by hand"},
+	}
+
+	got := groupLabelsDiff(current, desired)
+
+	want := map[string]int{"missing": 0, "recolored": 3, "redescribed": 4}
+	if len(got) != len(want) {
+		t.Fatalf("expected %d drifts, got %d: %v", len(want), len(got), got)
+	}
+
+	for _, drift := range got {
+		id, expected := want[drift.Label.Name]
+		if !expected {
+			t.Errorf("unexpected drift for label %s", drift.Label.Name)
+			continue
+		}
+		if drift.ID != id {
+			t.Errorf("label %s: got ID %d, want %d", drift.Label.Name, drift.ID, id)
+		}
+	}
+
+	// Gitlab may answer the color in a different case
+	upperCase := []gitlabLabelResponse{{ID: 2, Name: "matching", Color: "#ABCDEF", Description: "d"}}
+	if got := groupLabelsDiff(upperCase, []groupLabel{{Name: "matching", Color: "#abcdef", Description: "d"}}); len(got) != 0 {
+		t.Errorf("a color differing only in case should match, got %v", got)
+	}
+}
+
+func TestGroupSettingsDriftLabels(t *testing.T) {
+	desired, err := desiredGroupSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	group := func(id int, fullPath string, parentID any) map[string]any {
+		g := map[string]any{"id": id, "full_path": fullPath, "parent_id": parentID}
+		for key, value := range desired {
+			g[key] = value
+		}
+		return g
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/groups":
+			json.NewEncoder(w).Encode([]map[string]any{group(1, "top", nil), group(2, "top/sub", 1)})
+		case "/groups/1/labels":
+			label := defaultGroupLabels[0]
+			json.NewEncoder(w).Encode([]gitlabLabelResponse{{ID: 9, Name: label.Name, Color: label.Color, Description: label.Description}})
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	g := &gitlab{apiURL: server.URL, token: "t"}
+
+	drifts, err := g.GroupSettingsDrift(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The subgroup inherits the labels, so only the top-level group drifts
+	if len(drifts) != 1 || drifts[0].ID != 1 {
+		t.Fatalf("expected a drift for the top-level group only, got %v", drifts)
+	}
+
+	if len(drifts[0].Changes) != 0 {
+		t.Errorf("settings already match, got changes %v", drifts[0].Changes)
+	}
+
+	want := len(defaultGroupLabels) - 1
+	if len(drifts[0].Labels) != want {
+		t.Errorf("expected %d missing labels, got %v", want, drifts[0].Labels)
+	}
+}
+
+func TestApplyGroupSettingsLabels(t *testing.T) {
+	var mu sync.Mutex
+	requests := []string{}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		fmt.Fprint(w, `{}`)
+	}))
+	defer server.Close()
+
+	g := &gitlab{apiURL: server.URL, token: "t"}
+
+	drifts := []GroupDrift{{
+		ID:       1,
+		FullPath: "top",
+		Changes:  map[string]any{},
+		Labels: []LabelDrift{
+			{Label: groupLabel{Name: "new", Color: "#111111"}},
+			{ID: 7, Label: groupLabel{Name: "old", Color: "#222222"}},
+		},
+	}}
+
+	channel := make(chan string, 10)
+	if err := g.ApplyGroupSettings(drifts, &channel); err != nil {
+		t.Fatal(err)
+	}
+
+	sort.Strings(requests)
+	// No settings changed, so the group itself must not be updated
+	want := "POST /groups/1/labels,PUT /groups/1/labels/7"
+	if got := strings.Join(requests, ","); got != want {
+		t.Errorf("requests %q, want %q", got, want)
 	}
 }

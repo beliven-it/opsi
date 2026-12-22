@@ -986,6 +986,80 @@ func (g *gitlab) applyGroupSettings(groupID int, body any) error {
 	return err
 }
 
+func isTopLevelGroup(group map[string]any) bool {
+	return group["parent_id"] == nil
+}
+
+func (g *gitlab) listGroupLabels(groupID int) ([]gitlabLabelResponse, error) {
+	var allLabels []gitlabLabelResponse
+	perPage := 100
+
+	for page := 1; ; page++ {
+		endpoint := fmt.Sprintf("/groups/%d/labels", groupID)
+		response, err := g.request("GET", endpoint, nil, map[string]string{
+			"include_ancestor_groups": "false",
+			"per_page":                strconv.Itoa(perPage),
+			"page":                    strconv.Itoa(page),
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		var labels []gitlabLabelResponse
+		if err := json.Unmarshal(response, &labels); err != nil {
+			return nil, err
+		}
+
+		allLabels = append(allLabels, labels...)
+		if len(labels) < perPage {
+			return allLabels, nil
+		}
+	}
+}
+
+// Labels the group has beyond the default ones are left alone
+func groupLabelsDiff(current []gitlabLabelResponse, desired []groupLabel) []LabelDrift {
+	byName := map[string]gitlabLabelResponse{}
+	for _, label := range current {
+		byName[label.Name] = label
+	}
+
+	drifts := []LabelDrift{}
+	for _, label := range desired {
+		existing, found := byName[label.Name]
+		if !found {
+			drifts = append(drifts, LabelDrift{Label: label})
+			continue
+		}
+
+		if !strings.EqualFold(existing.Color, label.Color) || existing.Description != label.Description {
+			drifts = append(drifts, LabelDrift{ID: existing.ID, Label: label})
+		}
+	}
+
+	return drifts
+}
+
+func (g *gitlab) applyGroupLabels(groupID int, drifts []LabelDrift) error {
+	for _, drift := range drifts {
+		var err error
+		if drift.ID == 0 {
+			_, err = g.request("POST", fmt.Sprintf("/groups/%d/labels", groupID), drift.Label, nil)
+		} else {
+			_, err = g.request("PUT", fmt.Sprintf("/groups/%d/labels/%d", groupID, drift.ID), map[string]string{
+				"color":       drift.Label.Color,
+				"description": drift.Label.Description,
+			}, nil)
+		}
+
+		if err != nil {
+			return fmt.Errorf("label %s: %w", drift.Label.Name, err)
+		}
+	}
+
+	return nil
+}
+
 // A groupID of zero means the whole instance
 func (g *gitlab) GroupSettingsDrift(groupID int) ([]GroupDrift, error) {
 	desired, err := desiredGroupSettings()
@@ -1012,7 +1086,17 @@ func (g *gitlab) GroupSettingsDrift(groupID int) ([]GroupDrift, error) {
 		}
 
 		changes, from := groupSettingsDiff(group, desired)
-		if len(changes) == 0 {
+
+		labels := []LabelDrift{}
+		if isTopLevelGroup(group) {
+			current, err := g.listGroupLabels(id)
+			if err != nil {
+				return nil, fmt.Errorf("labels of group %s: %w", fullPath, err)
+			}
+			labels = groupLabelsDiff(current, defaultGroupLabels)
+		}
+
+		if len(changes) == 0 && len(labels) == 0 {
 			continue
 		}
 
@@ -1021,6 +1105,7 @@ func (g *gitlab) GroupSettingsDrift(groupID int) ([]GroupDrift, error) {
 			FullPath: fullPath,
 			Changes:  changes,
 			From:     from,
+			Labels:   labels,
 		})
 	}
 
@@ -1036,10 +1121,19 @@ func (g *gitlab) ApplyGroupSettings(drifts []GroupDrift, channel *chan string) e
 		go func(drift GroupDrift) {
 			defer wg.Done()
 
-			err := g.applyGroupSettings(drift.ID, drift.Changes)
+			if len(drift.Changes) > 0 {
+				err := g.applyGroupSettings(drift.ID, drift.Changes)
+				if err != nil {
+					failed.Add(1)
+					*channel <- fmt.Sprintf("Error on update settings for group %s: %s", drift.FullPath, err.Error())
+					return
+				}
+			}
+
+			err := g.applyGroupLabels(drift.ID, drift.Labels)
 			if err != nil {
 				failed.Add(1)
-				*channel <- fmt.Sprintf("Error on update settings for group %s: %s", drift.FullPath, err.Error())
+				*channel <- fmt.Sprintf("Error on update labels for group %s: %s", drift.FullPath, err.Error())
 				return
 			}
 
@@ -1080,6 +1174,13 @@ func (g *gitlab) createGroup(payload gitlabCreateSubgroupRequest) (int, error) {
 	err = g.applyGroupSettings(subgroup.ID, defaultGroupSettings)
 	if err != nil {
 		return 0, err
+	}
+
+	if payload.ParentID == nil {
+		err = g.applyGroupLabels(subgroup.ID, groupLabelsDiff(nil, defaultGroupLabels))
+		if err != nil {
+			return 0, err
+		}
 	}
 
 	// If the group is create at root level,

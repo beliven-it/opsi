@@ -101,12 +101,46 @@ func ptr[T any](value T) *T {
 	return &value
 }
 
+type groupLabel struct {
+	Name        string `json:"name"`
+	Color       string `json:"color"`
+	Description string `json:"description"`
+}
+
+// Managed on top-level groups only: subgroups and their projects inherit group labels
+var defaultGroupLabels = []groupLabel{
+	{
+		Name:        "security::risk-accepted",
+		Color:       "#d9534f",
+		Description: "Dependency audits do not block the merge. Comment the advisory and the remediation plan on the merge request.",
+	},
+	{
+		Name:        "ci::skip-tests",
+		Color:       "#f0ad4e",
+		Description: "The test job is skipped. Only for merge requests that change the pipeline itself.",
+	},
+}
+
+type gitlabLabelResponse struct {
+	ID          int    `json:"id"`
+	Name        string `json:"name"`
+	Color       string `json:"color"`
+	Description string `json:"description"`
+}
+
+// An ID of zero means the label is missing and must be created
+type LabelDrift struct {
+	ID    int
+	Label groupLabel
+}
+
 // From holds the previous values, for the dry-run report only
 type GroupDrift struct {
 	ID       int
 	FullPath string
 	Changes  map[string]any
 	From     map[string]any
+	Labels   []LabelDrift
 }
 
 type gitlabCreateProjectRequest struct {
