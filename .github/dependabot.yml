@@ -7,10 +7,9 @@ updates:
     interval: daily
     time: '00:00'
   open-pull-requests-limit: 10
-  reviewers:
-    - valentinocossar
   assignees:
-    - casvaldot
+    - beliven-alex-zongaro
+    - beliven-valentino-cossar
   commit-message:
     prefix: fix
     prefix-development: chore
@@ -22,10 +21,9 @@ updates:
     interval: weekly
     time: '00:00'
   open-pull-requests-limit: 10
-  reviewers:
-    - valentinocossar
   assignees:
-    - casvaldot
+    - beliven-alex-zongaro
+    - beliven-valentino-cossar
   commit-message:
     prefix: fix
     prefix-development: chore
